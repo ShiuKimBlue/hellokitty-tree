@@ -1,0 +1,8 @@
+# Local-only files & unreferenced large assets
+HelloKitty.png
+AGENTS.md
+
+# OS / Deployment metadata
+.DS_Store
+Thumbs.db
+.vercel
