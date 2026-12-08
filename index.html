@@ -4038,7 +4038,8 @@
         zenTimer = setTimeout(() => {
           if (!document.getElementById('atelierDrawer').classList.contains('open') &&
               !document.getElementById('cardStudioModal').classList.contains('open') &&
-              !document.getElementById('cardViewerModal').classList.contains('open')) {
+              !document.getElementById('cardViewerModal').classList.contains('open') &&
+              !document.getElementById('postcardModal').classList.contains('open')) {
             document.body.classList.add('zen-idle');
           }
         }, 5000);
@@ -4200,14 +4201,17 @@
         if (state.isDraggingLever) onLeverPointerMove(e.clientY);
       });
 
-      window.addEventListener('pointerup', () => {
-        if (state.isDraggingLever) {
-          if (!leverFiredThisPull && state.leverPull > 0.38) {
-            dispenseNewMochiOntoTree();
-          }
-          state.isDraggingLever = false;
+      function endLeverDrag(allowDispense) {
+        if (!state.isDraggingLever) return;
+        if (allowDispense && !leverFiredThisPull && state.leverPull > 0.38) {
+          dispenseNewMochiOntoTree();
         }
-      });
+        state.isDraggingLever = false;
+      }
+
+      window.addEventListener('pointerup', () => endLeverDrag(true));
+      window.addEventListener('pointercancel', () => endLeverDrag(false));
+      window.addEventListener('blur', () => endLeverDrag(false));
 
       function runAnimatedLeverDispense() {
         wakeUI();
@@ -4266,13 +4270,16 @@
         }
       });
 
-      window.addEventListener('pointerup', () => {
-        if (slidingGather) {
-          slidingGather = false;
-          slideThumb.style.transform = 'translateX(0px)';
-          slideFill.style.width = '0%';
-        }
-      });
+      function cancelSlideGather() {
+        if (!slidingGather) return;
+        slidingGather = false;
+        slideThumb.style.transform = 'translateX(0px)';
+        slideFill.style.width = '0%';
+      }
+
+      window.addEventListener('pointerup', cancelSlideGather);
+      window.addEventListener('pointercancel', cancelSlideGather);
+      window.addEventListener('blur', cancelSlideGather);
 
       document.getElementById('cheersToastBtn').addEventListener('click', (e) => {
         e.stopPropagation();
@@ -4584,9 +4591,39 @@
 
       // Breath / Wind Gust Sensor
       let breathStream = null;
+      let breathAudioCtx = null;
+      let breathSource = null;
       let breathAnalyser = null;
       let breathRaf = 0;
+      let breathSessionId = 0;
       const breathBtn = document.getElementById('breathToggle');
+
+      function stopBreathTracking() {
+        breathSessionId += 1;
+        state.breathEnabled = false;
+        breathBtn.classList.remove('active');
+        if (breathRaf) {
+          cancelAnimationFrame(breathRaf);
+          breathRaf = 0;
+        }
+        if (breathSource) {
+          try { breathSource.disconnect(); } catch (_) {}
+          breathSource = null;
+        }
+        breathAnalyser = null;
+        if (breathStream) {
+          breathStream.getTracks().forEach((t) => {
+            t.onended = null;
+            t.stop();
+          });
+          breathStream = null;
+        }
+        if (breathAudioCtx) {
+          const ctxToClose = breathAudioCtx;
+          breathAudioCtx = null;
+          ctxToClose.close().catch(() => {});
+        }
+      }
 
       function triggerBreezeSway() {
         mochiItems.forEach((m) => {
@@ -4603,33 +4640,47 @@
         wakeUI();
 
         if (state.breathEnabled) {
-          state.breathEnabled = false;
-          breathBtn.classList.remove('active');
-          if (breathRaf) cancelAnimationFrame(breathRaf);
-          if (breathStream) {
-            breathStream.getTracks().forEach((t) => t.stop());
-            breathStream = null;
-          }
+          stopBreathTracking();
           return;
         }
 
         triggerBreezeSway();
-        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          showGestureToast(classifyCameraErrorMessage({ message: 'INSECURE_MEDIA_CONTEXT' }, 'mic'), 3200, true);
+          return;
+        }
 
+        const myBreathSession = ++breathSessionId;
         try {
-          breathStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          if (myBreathSession !== breathSessionId) {
+            stream.getTracks().forEach((t) => t.stop());
+            return;
+          }
           const AC = window.AudioContext || window.webkitAudioContext;
-          const ac = new AC();
-          const src = ac.createMediaStreamSource(breathStream);
-          breathAnalyser = ac.createAnalyser();
+          if (!AC) {
+            stream.getTracks().forEach((t) => t.stop());
+            throw new Error('AUDIO_CTX_UNAVAILABLE');
+          }
+          breathStream = stream;
+          breathStream.getAudioTracks().forEach((track) => {
+            track.onended = () => {
+              if (state.breathEnabled && myBreathSession === breathSessionId) {
+                stopBreathTracking();
+              }
+            };
+          });
+          breathAudioCtx = new AC();
+          breathSource = breathAudioCtx.createMediaStreamSource(breathStream);
+          breathAnalyser = breathAudioCtx.createAnalyser();
           breathAnalyser.fftSize = 256;
-          src.connect(breathAnalyser);
+          breathSource.connect(breathAnalyser);
           const buf = new Uint8Array(breathAnalyser.frequencyBinCount);
           state.breathEnabled = true;
           breathBtn.classList.add('active');
 
           const pollBreath = () => {
-            if (!state.breathEnabled) return;
+            if (!state.breathEnabled || myBreathSession !== breathSessionId || !breathAnalyser) return;
             breathAnalyser.getByteFrequencyData(buf);
             let sum = 0;
             for (let i = 0; i < 32; i++) sum += buf[i];
@@ -4639,7 +4690,12 @@
             breathRaf = requestAnimationFrame(pollBreath);
           };
           breathRaf = requestAnimationFrame(pollBreath);
-        } catch (_) {}
+        } catch (err) {
+          if (myBreathSession === breathSessionId) {
+            stopBreathTracking();
+            showGestureToast(classifyCameraErrorMessage(err, 'mic'), 3200, true);
+          }
+        }
       });
 
       // Photo Upload
@@ -4668,8 +4724,11 @@
               tex.encoding = THREE.sRGBEncoding;
               const card = photoCards[nextUploadSlot % photoCards.length];
               nextUploadSlot += 1;
+              const prevMap = card.photoMat.map;
               card.photoMat.map = tex;
               card.photoMat.needsUpdate = true;
+              if (prevMap && prevMap !== tex) prevMap.dispose();
+              img.onload = null;
               if (idx === 0) {
                 setSpatialMode('nebula');
                 state.focusedPhotoCard = card;
@@ -5388,25 +5447,31 @@
         resetGestureRuntime();
       }
 
-      function classifyCameraErrorMessage(err) {
+      function classifyCameraErrorMessage(err, kind = 'camera') {
+        const label = kind === 'mic' ? '麦克风' : '摄像头';
         const name = (err && err.name) || '';
         const msg = (err && err.message) || '';
         if (msg === 'HANDS_CDN_UNAVAILABLE') {
           return '手势引擎加载失败，请检查网络或刷新重试';
         }
+        if (msg === 'AUDIO_CTX_UNAVAILABLE') {
+          return '当前浏览器不支持音频分析上下文';
+        }
         if (msg === 'INSECURE_MEDIA_CONTEXT') {
-          return '请使用 HTTPS 或 localhost 访问以启用摄像头';
+          return `请使用 HTTPS 或 localhost 访问以启用${label}`;
         }
         if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
-          return '已拒绝摄像头权限，请在浏览器设置中开启';
+          return `已拒绝${label}权限，请在浏览器设置中开启`;
         }
         if (name === 'NotFoundError' || name === 'DevicesNotFoundError' || name === 'OverconstrainedError') {
-          return '未检测到可用摄像头设备';
+          return `未检测到可用${label}设备`;
         }
         if (name === 'NotReadableError' || name === 'TrackStartError') {
-          return '摄像头正被其他应用占用，请关闭后重试';
+          return `${label}正被其他应用占用，请关闭后重试`;
         }
-        return '无法启动摄像头手势识别，请检查设备与权限';
+        return kind === 'mic'
+          ? '无法启动麦克风风感检测，请检查设备与权限'
+          : '无法启动摄像头手势识别，请检查设备与权限';
       }
 
       gestureBtn.addEventListener('click', async (e) => {
@@ -5717,6 +5782,23 @@
           }
         }
       });
+
+      function cancelPointerSceneDrag() {
+        container.classList.remove('dragging');
+        if (state.draggedMochi && state.dragSource === 'pointer') {
+          state.draggedMochi.isDragged = false;
+          state.draggedMochi = null;
+          state.dragSource = null;
+          tetherLine.visible = false;
+        }
+        if (state.isDraggingScene) {
+          state.isDraggingScene = false;
+          if (state.dragSource === 'pointer') state.dragSource = null;
+        }
+      }
+
+      window.addEventListener('pointercancel', cancelPointerSceneDrag);
+      window.addEventListener('blur', cancelPointerSceneDrag);
 
       container.addEventListener('wheel', (e) => {
         e.preventDefault();
